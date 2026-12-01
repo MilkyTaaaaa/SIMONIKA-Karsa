@@ -6,12 +6,17 @@ import retrofit2.Response
 import retrofit2.http.*
 
 interface ApiService {
+    // 1. Auth & Profil
     @POST("auth/login")
     suspend fun login(@Body body: LoginRequest): Response<LoginResponse>
 
     @POST("auth/logout")
     suspend fun logout(): Response<MessageResponse>
 
+    @GET("me")
+    suspend fun getProfile(): Response<UserProfileResponse>
+
+    // 2. Presensi & Monitoring Rekan
     @Multipart
     @POST("presensi/datang")
     suspend fun presensiDatang(
@@ -37,4 +42,54 @@ interface ApiService {
 
     @GET("presensi/rekap")
     suspend fun getRekapPresensi(@Query("bulan") bulan: String? = null): Response<RekapResponse>
+
+    // 3. Agenda / Rencana Bulanan
+    @GET("rencana-bulanan")
+    suspend fun getRencanaBulanan(@Query("bulan") bulan: String? = null): Response<RencanaBulananResponse>
+
+    @POST("rencana-bulanan")
+    suspend fun simpanRencanaBulanan(@Body body: RencanaBulananRequest): Response<MessageResponse>
+
+    @PUT("rencana-bulanan")
+    suspend fun updateRencanaBulanan(@Body body: RencanaBulananRequest): Response<MessageResponse>
+
+    // 4. Kegiatan / Laporan Harian
+    @GET("laporan-harian")
+    suspend fun getLaporanHarian(@Query("bulan") bulan: String? = null): Response<LaporanHarianListResponse>
+
+    @Multipart
+    @POST("laporan-harian")
+    suspend fun kirimLaporanHarian(
+        @Part("date") date: RequestBody,
+        @Part("realisasi_kegiatan") realisasiKegiatan: RequestBody,
+        @Part("is_luar_jam_kerja") isLuarJamKerja: RequestBody,
+        @Part("status") status: RequestBody,
+        @Part bukti: MultipartBody.Part?
+    ): Response<MessageResponse>
+
+    @PUT("laporan-harian/{id}")
+    suspend fun updateLaporanHarian(
+        @Path("id") id: Int,
+        @Body body: LaporanHarianUpdateRequest
+    ): Response<MessageResponse>
+
+    @POST("laporan-harian/{id}/kirim")
+    suspend fun kirimDraftLaporan(@Path("id") id: Int): Response<MessageResponse>
+
+    @Multipart
+    @POST("laporan-harian/{id}/kirim")
+    suspend fun kirimDraftLaporanDenganBukti(
+        @Path("id") id: Int,
+        @Part bukti: MultipartBody.Part
+    ): Response<MessageResponse>
+
+    @DELETE("laporan-harian/{id}")
+    suspend fun hapusLaporanHarian(@Path("id") id: Int): Response<MessageResponse>
+
+    // 5. Kinerja / TUKIN & Feedback Lurah
+    @GET("tukin")
+    suspend fun getTukin(@Query("bulan") bulan: String? = null): Response<TukinResponse>
+
+    @GET("feedback")
+    suspend fun getFeedback(@Query("bulan") bulan: String? = null): Response<FeedbackListResponse>
 }

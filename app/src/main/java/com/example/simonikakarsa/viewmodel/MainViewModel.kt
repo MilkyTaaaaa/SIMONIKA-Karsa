@@ -9,21 +9,22 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.simonikakarsa.data.LocalDatabaseHelper
 import com.example.simonikakarsa.data.SessionManager
-import com.example.simonikakarsa.network.ApiClient
-import com.example.simonikakarsa.network.IzinRequest
-import com.example.simonikakarsa.network.LoginRequest
-import com.example.simonikakarsa.network.PresensiItem
-import com.example.simonikakarsa.network.PulangAwalRequest
-import com.example.simonikakarsa.network.RekapItem
-import com.example.simonikakarsa.network.RekanStatusItem
+import com.example.simonikakarsa.network.*
 import com.example.simonikakarsa.utils.FileUtils
+import com.example.simonikakarsa.utils.GeoUtils
+import com.example.simonikakarsa.utils.GeoValidationResult
 import com.example.simonikakarsa.utils.toTextBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import retrofit2.Response
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -31,22 +32,34 @@ data class MainUiState(
     val isLoggedIn: Boolean = false,
     val userName: String = "",
     val userRole: String = "",
+    val profile: UserProfileResponse? = null,
     val isLoading: Boolean = false,
     val feedbackMessage: String? = null,
     val isError: Boolean = false,
 
-    // Draft agenda tersimpan di SharedPreferences
+    // Draft agenda & validasi radius geofence
     val draftAgenda: String = "",
+    val lastGeoCheck: GeoValidationResult? = null,
 
     // Tab Rekan Hari Ini
     val tanggalHariIni: String = "",
     val rekanList: List<RekanStatusItem> = emptyList(),
 
-    // Tab Riwayat & Rekap + Cache Offline SQLite
+    // Tab Riwayat & Rekap Presensi (+ Cache Offline SQLite)
     val selectedBulan: String = SimpleDateFormat("yyyy-MM", Locale.US).format(Date()),
     val riwayatList: List<PresensiItem> = emptyList(),
     val rekapItem: RekapItem? = null,
-    val isOfflineCache: Boolean = false
+    val isOfflineCache: Boolean = false,
+
+    // Modul Agenda & Kegiatan (PPT)
+    val rencanaBulanan: String? = null,
+    val laporanList: List<LaporanHarianItem> = emptyList(),
+
+    // Modul Kinerja 3 Bulan & Feedback Lurah (PPT)
+    val tukinBulanIni: TukinItem? = null,
+    val statusTukin: String = "",
+    val riwayatKinerja3Bulan: List<KinerjaBulananSummary> = emptyList(),
+    val feedbackList: List<FeedbackItem> = emptyList()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,37 +98,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiState = uiState.copy(selectedBulan = bulan)
     }
 
+    fun cekRadiusKantor(lat: Double, lng: Double): GeoValidationResult {
+        val hasil = GeoUtils.validasiRadiusKantor(lat, lng)
+        uiState = uiState.copy(lastGeoCheck = hasil)
+        return hasil
+    }
+
+    // ==================== ERROR HANDLING TERPUSAT ====================
+
     private fun setStatus(message: String, isError: Boolean = false) {
         uiState = uiState.copy(isLoading = false, feedbackMessage = message, isError = isError)
     }
 
-    private fun parseError(response: Response<*>): String {
+    private fun handleErrorResponse(response: Response<*>): String {
+        if (response.code() == 401 && uiState.isLoggedIn) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) { localDb.clearCache() }
+                sessionManager.clearSession()
+                uiState = MainUiState(
+                    isLoggedIn = false,
+                    feedbackMessage = "Sesi login berakhir, silakan masuk kembali.",
+                    isError = true
+                )
+            }
+            return "Sesi login berakhir, silakan masuk kembali."
+        }
+
         val raw = try {
             response.errorBody()?.string()
         } catch (_: Exception) {
             null
         }
+
         if (!raw.isNullOrBlank()) {
             try {
                 val json = JSONObject(raw)
                 val msg = json.optString("message", "")
+
                 if (json.has("jarak_meter") && json.has("radius_meter")) {
                     val jarak = json.optInt("jarak_meter")
                     val radius = json.optInt("radius_meter")
                     return "$msg (Jarak: $jarak m, Maks: $radius m)"
                 }
+
+                // Ambil pesan validasi pertama dari Laravel (errors.{field}[0])
+                val errorsObj = json.optJSONObject("errors")
+                if (errorsObj != null) {
+                    val keys = errorsObj.keys()
+                    if (keys.hasNext()) {
+                        val firstArray = errorsObj.optJSONArray(keys.next())
+                        val firstErr = firstArray?.optString(0)
+                        if (!firstErr.isNullOrBlank()) return firstErr
+                    }
+                }
+
                 if (msg.isNotBlank()) return msg
             } catch (_: Exception) {
             }
         }
-        return "Request gagal (HTTP ${response.code()})"
+
+        return when (response.code()) {
+            401 -> "Username atau password salah."
+            403 -> "Anda tidak memiliki akses untuk fitur ini."
+            404 -> "Data atau endpoint tidak ditemukan."
+            409 -> "Data sudah tercatat sebelumnya."
+            422 -> "Data yang dikirim tidak valid."
+            in 500..599 -> "Server sedang bermasalah (HTTP ${response.code()}). Coba lagi nanti."
+            else -> "Permintaan gagal (HTTP ${response.code()})."
+        }
     }
 
-    // ==================== 1. AUTH (LOGIN & LOGOUT) ====================
+    private fun handleException(prefix: String, e: Exception): String {
+        return when (e) {
+            is SocketTimeoutException -> "$prefix: Koneksi timeout. Pastikan server menyala."
+            is ConnectException, is UnknownHostException -> "$prefix: Tidak dapat terhubung ke server."
+            is IOException -> "$prefix: Gangguan jaringan (${e.localizedMessage ?: "offline"})."
+            else -> "$prefix: ${e.localizedMessage ?: "Terjadi kesalahan tidak terduga."}"
+        }
+    }
+
+    // ==================== 1. AUTH & PROFIL ====================
 
     fun login(username: String, password: String) {
         if (username.isBlank() || password.isBlank()) {
-            setStatus("Username dan password wajib diisi", isError = true)
+            setStatus("Username dan password wajib diisi.", isError = true)
             return
         }
         viewModelScope.launch {
@@ -141,10 +207,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     refreshAllData()
                 } else {
-                    setStatus(parseError(response), isError = true)
+                    setStatus(handleErrorResponse(response), isError = true)
                 }
             } catch (e: Exception) {
-                setStatus("Gagal terhubung ke server: ${e.localizedMessage}", isError = true)
+                setStatus(handleException("Gagal login", e), isError = true)
             }
         }
     }
@@ -155,8 +221,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.logout()
             } catch (_: Exception) {
-                // Tetap bersihkan sesi lokal walau server sedang offline
             }
+            withContext(Dispatchers.IO) { localDb.clearCache() }
             sessionManager.clearSession()
             uiState = MainUiState(
                 isLoggedIn = false,
@@ -166,7 +232,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== 2. PRESENSI (DATANG, TUGAS LUAR, IZIN, PULANG AWAL) ====================
+    fun loadProfile() {
+        viewModelScope.launch {
+            try {
+                val res = api.getProfile()
+                if (res.isSuccessful && res.body() != null) {
+                    val prof = res.body()!!
+                    uiState = uiState.copy(
+                        profile = prof,
+                        userName = prof.name,
+                        userRole = prof.role
+                    )
+                } else if (res.code() == 401) {
+                    handleErrorResponse(res)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    // ==================== 2. PRESENSI ====================
 
     fun submitPresensiDatang(
         type: String,
@@ -180,6 +265,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             setStatus("Koordinat GPS belum didapatkan. Tekan 'Ambil Lokasi GPS' dulu.", isError = true)
             return
         }
+        if (type == "datang") {
+            val geo = cekRadiusKantor(latitude, longitude)
+            if (!geo.isInRadius) {
+                setStatus(
+                    "Posisi di luar radius kantor (Jarak: ${geo.jarakMeter} m, Maks: ${geo.radiusMeter} m).",
+                    isError = true
+                )
+                return
+            }
+        }
         if (buktiUri == null) {
             setStatus("Foto selfie atau berkas bukti wajib dilampirkan.", isError = true)
             return
@@ -190,9 +285,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val partResult = withContext(Dispatchers.IO) {
                 FileUtils.uriToMultipartPart(appContext, buktiUri, "bukti")
             }
-
             val buktiPart = partResult.getOrElse { err ->
-                setStatus(err.message ?: "Gagal memproses file bukti", isError = true)
+                setStatus(err.message ?: "Gagal memproses berkas bukti.", isError = true)
                 return@launch
             }
 
@@ -212,10 +306,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     setStatus(response.body()?.message ?: "Presensi berhasil disimpan", isError = false)
                     refreshAllData()
                 } else {
-                    setStatus(parseError(response), isError = true)
+                    setStatus(handleErrorResponse(response), isError = true)
                 }
             } catch (e: Exception) {
-                setStatus("Gagal mengirim presensi: ${e.localizedMessage}", isError = true)
+                setStatus(handleException("Gagal mengirim presensi", e), isError = true)
             }
         }
     }
@@ -233,10 +327,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     setStatus(response.body()?.message ?: "Izin berhasil diajukan", isError = false)
                     refreshAllData()
                 } else {
-                    setStatus(parseError(response), isError = true)
+                    setStatus(handleErrorResponse(response), isError = true)
                 }
             } catch (e: Exception) {
-                setStatus("Gagal mengajukan izin: ${e.localizedMessage}", isError = true)
+                setStatus(handleException("Gagal mengajukan izin", e), isError = true)
             }
         }
     }
@@ -254,19 +348,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     setStatus(response.body()?.message ?: "Pulang awal berhasil dicatat", isError = false)
                     refreshAllData()
                 } else {
-                    setStatus(parseError(response), isError = true)
+                    setStatus(handleErrorResponse(response), isError = true)
                 }
             } catch (e: Exception) {
-                setStatus("Gagal mencatat pulang awal: ${e.localizedMessage}", isError = true)
+                setStatus(handleException("Gagal mencatat pulang awal", e), isError = true)
             }
         }
     }
 
-    // ==================== 3. REKAN HARI INI & 4. RIWAYAT + REKAP (SQLITE FALLBACK) ====================
+    // ==================== 3. REKAN & RIWAYAT (+ SQLITE FALLBACK) ====================
 
     fun refreshAllData() {
+        val bulan = uiState.selectedBulan
+        loadProfile()
         loadRekanHariIni()
-        loadRiwayatDanRekap(uiState.selectedBulan)
+        loadRiwayatDanRekap(bulan)
+        loadRencanaBulanan(bulan)
+        loadLaporanHarian(bulan)
+        loadKinerjaDanFeedback(bulan)
     }
 
     fun loadRekanHariIni() {
@@ -279,11 +378,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tanggalHariIni = body.tanggal,
                         rekanList = body.data
                     )
-                } else if (response.code() == 403) {
-                    setStatus("Role '${uiState.userRole}' tidak memiliki akses /presensi/hari-ini (khusus Pamong & Lurah)", isError = true)
+                } else if (response.code() == 401 || response.code() == 403) {
+                    setStatus(handleErrorResponse(response), isError = true)
                 }
             } catch (_: Exception) {
-                // Ditangani oleh indikator offline di tab Riwayat
             }
         }
     }
@@ -313,10 +411,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isLoading = false
                     )
                 } else {
-                    setStatus(parseError(riwayatRes), isError = true)
+                    setStatus(handleErrorResponse(riwayatRes), isError = true)
                 }
             } catch (_: Exception) {
-                // Fallback otomatis ke SQLite lokal saat offline / server mati
                 val cached = withContext(Dispatchers.IO) {
                     localDb.getCachePresensi()
                 }
@@ -324,9 +421,239 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     riwayatList = cached,
                     isOfflineCache = true,
                     isLoading = false,
-                    feedbackMessage = "Server tidak terjangkau. Menampilkan ${cached.size} data cache SQLite.",
+                    feedbackMessage = "Mode offline: menampilkan ${cached.size} data cache SQLite.",
                     isError = false
                 )
+            }
+        }
+    }
+
+    // ==================== 4. AGENDA / RENCANA BULANAN & KEGIATAN ====================
+
+    fun loadRencanaBulanan(bulan: String = uiState.selectedBulan) {
+        viewModelScope.launch {
+            try {
+                val res = api.getRencanaBulanan(bulan)
+                if (res.isSuccessful && res.body() != null) {
+                    uiState = uiState.copy(rencanaBulanan = res.body()!!.rencanaKegiatan)
+                } else if (res.code() == 401) {
+                    handleErrorResponse(res)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun simpanRencanaBulanan(bulan: String, rencanaKegiatan: String) {
+        if (rencanaKegiatan.isBlank()) {
+            setStatus("Rencana kegiatan bulanan wajib diisi.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            try {
+                val body = RencanaBulananRequest(bulan.trim(), rencanaKegiatan.trim())
+                val response = if (uiState.rencanaBulanan.isNullOrBlank()) {
+                    api.simpanRencanaBulanan(body)
+                } else {
+                    api.updateRencanaBulanan(body)
+                }
+
+                if (response.isSuccessful) {
+                    uiState = uiState.copy(rencanaBulanan = rencanaKegiatan.trim())
+                    setStatus(response.body()?.message ?: "Rencana bulanan tersimpan", isError = false)
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal menyimpan rencana bulanan", e), isError = true)
+            }
+        }
+    }
+
+    fun loadLaporanHarian(bulan: String = uiState.selectedBulan) {
+        viewModelScope.launch {
+            try {
+                val res = api.getLaporanHarian(bulan)
+                if (res.isSuccessful && res.body() != null) {
+                    uiState = uiState.copy(laporanList = res.body()!!.data)
+                } else if (res.code() == 401) {
+                    handleErrorResponse(res)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun submitLaporanHarian(
+        date: String,
+        realisasiKegiatan: String,
+        isLuarJamKerja: Boolean,
+        status: String = "terkirim",
+        buktiUri: Uri?
+    ) {
+        if (date.isBlank() || realisasiKegiatan.isBlank()) {
+            setStatus("Tanggal dan uraian realisasi kegiatan wajib diisi.", isError = true)
+            return
+        }
+        if (status == "terkirim" && buktiUri == null) {
+            setStatus("Bukti kegiatan wajib dilampirkan untuk mengirim laporan.", isError = true)
+            return
+        }
+
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            val buktiPart = if (buktiUri != null) {
+                val partRes = withContext(Dispatchers.IO) {
+                    FileUtils.uriToMultipartPart(appContext, buktiUri, "bukti")
+                }
+                partRes.getOrElse { err ->
+                    setStatus(err.message ?: "Gagal memproses lampiran kegiatan.", isError = true)
+                    return@launch
+                }
+            } else null
+
+            try {
+                val response = api.kirimLaporanHarian(
+                    date = date.trim().toTextBody(),
+                    realisasiKegiatan = realisasiKegiatan.trim().toTextBody(),
+                    isLuarJamKerja = (if (isLuarJamKerja) "1" else "0").toTextBody(),
+                    status = status.toTextBody(),
+                    bukti = buktiPart
+                )
+
+                if (response.isSuccessful) {
+                    setStatus(response.body()?.message ?: "Laporan kegiatan tersimpan", isError = false)
+                    loadLaporanHarian(uiState.selectedBulan)
+                    loadKinerjaDanFeedback(uiState.selectedBulan)
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal mengirim laporan kegiatan", e), isError = true)
+            }
+        }
+    }
+
+    fun updateLaporanHarian(laporanId: Int, realisasiKegiatan: String, isLuarJamKerja: Boolean) {
+        if (realisasiKegiatan.isBlank()) {
+            setStatus("Uraian realisasi kegiatan wajib diisi.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            try {
+                val response = api.updateLaporanHarian(
+                    laporanId,
+                    LaporanHarianUpdateRequest(realisasiKegiatan.trim(), isLuarJamKerja)
+                )
+                if (response.isSuccessful) {
+                    setStatus(response.body()?.message ?: "Laporan berhasil diperbarui", isError = false)
+                    loadLaporanHarian(uiState.selectedBulan)
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal memperbarui laporan", e), isError = true)
+            }
+        }
+    }
+
+    fun kirimDraftLaporan(laporanId: Int, buktiUri: Uri? = null) {
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            try {
+                val response = if (buktiUri != null) {
+                    val partRes = withContext(Dispatchers.IO) {
+                        FileUtils.uriToMultipartPart(appContext, buktiUri, "bukti")
+                    }
+                    val part = partRes.getOrElse { err ->
+                        setStatus(err.message ?: "Gagal memproses bukti draft.", isError = true)
+                        return@launch
+                    }
+                    api.kirimDraftLaporanDenganBukti(laporanId, part)
+                } else {
+                    api.kirimDraftLaporan(laporanId)
+                }
+
+                if (response.isSuccessful) {
+                    setStatus(response.body()?.message ?: "Draft laporan berhasil dikirim", isError = false)
+                    loadLaporanHarian(uiState.selectedBulan)
+                    loadKinerjaDanFeedback(uiState.selectedBulan)
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal mengirim draft laporan", e), isError = true)
+            }
+        }
+    }
+
+    fun hapusLaporanHarian(laporanId: Int) {
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            try {
+                val response = api.hapusLaporanHarian(laporanId)
+                if (response.isSuccessful) {
+                    setStatus(response.body()?.message ?: "Laporan berhasil dihapus", isError = false)
+                    loadLaporanHarian(uiState.selectedBulan)
+                    loadKinerjaDanFeedback(uiState.selectedBulan)
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal menghapus laporan", e), isError = true)
+            }
+        }
+    }
+
+    // ==================== 5. KINERJA (3 BULAN TERAKHIR) & FEEDBACK LURAH ====================
+
+    fun loadKinerjaDanFeedback(bulan: String = uiState.selectedBulan) {
+        viewModelScope.launch {
+            val myId = sessionManager.getUserId()
+            try {
+                val tukinRes = api.getTukin(bulan)
+                var currentMonthSummary: KinerjaBulananSummary? = null
+
+                if (tukinRes.isSuccessful && tukinRes.body() != null) {
+                    val body = tukinRes.body()!!
+                    val myTukin = body.data.firstOrNull { it.userId == myId } ?: body.data.firstOrNull()
+                    currentMonthSummary = KinerjaBulananSummary(bulan, body.status, myTukin)
+                    uiState = uiState.copy(
+                        tukinBulanIni = myTukin,
+                        statusTukin = body.status
+                    )
+                } else if (tukinRes.code() == 401) {
+                    handleErrorResponse(tukinRes)
+                    return@launch
+                }
+
+                val fbRes = api.getFeedback(bulan)
+                if (fbRes.isSuccessful && fbRes.body() != null) {
+                    uiState = uiState.copy(feedbackList = fbRes.body()!!.data)
+                }
+
+                // Ambil riwayat kinerja 3 bulan terakhir (tanpa request ganda jika bulan sama)
+                val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
+                val cal = Calendar.getInstance()
+                val summaries = mutableListOf<KinerjaBulananSummary>()
+                for (i in 0..2) {
+                    val targetBulan = fmt.format(cal.time)
+                    if (targetBulan == bulan && currentMonthSummary != null) {
+                        summaries.add(currentMonthSummary)
+                    } else {
+                        val res = api.getTukin(targetBulan)
+                        if (res.isSuccessful && res.body() != null) {
+                            val b = res.body()!!
+                            val item = b.data.firstOrNull { it.userId == myId } ?: b.data.firstOrNull()
+                            summaries.add(KinerjaBulananSummary(targetBulan, b.status, item))
+                        }
+                    }
+                    cal.add(Calendar.MONTH, -1)
+                }
+                uiState = uiState.copy(riwayatKinerja3Bulan = summaries)
+            } catch (_: Exception) {
             }
         }
     }

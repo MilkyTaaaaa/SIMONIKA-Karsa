@@ -52,19 +52,18 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
+    // 1. Networking (Retrofit + OkHttp)
     implementation("com.squareup.retrofit2:retrofit:2.11.0")
     implementation("com.squareup.retrofit2:converter-gson:2.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
 
-    // 2. ViewModel & Coroutines untuk Jetpack Compose
+    // 2. ViewModel untuk Jetpack Compose
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
 
     // 3. Google Play Services Location (Ambil Koordinat GPS Presensi)
     implementation("com.google.android.gms:play-services-location:21.3.0")
 
-    // 4. Coil (Menampilkan preview foto selfie di Compose)
+    // 4. Coil (Preview foto selfie di Compose)
     implementation("io.coil-kt:coil-compose:2.7.0")
-
 }

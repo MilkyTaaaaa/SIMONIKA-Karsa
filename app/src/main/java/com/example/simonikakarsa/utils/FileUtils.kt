@@ -36,6 +36,8 @@ object FileUtils {
             val mimeType = contentResolver.getType(uri) ?: "image/jpeg"
             val ext = when {
                 mimeType.contains("pdf", ignoreCase = true) -> ".pdf"
+                mimeType.contains("wordprocessingml", ignoreCase = true) ||
+                        mimeType.contains("msword", ignoreCase = true) -> ".docx"
                 mimeType.contains("png", ignoreCase = true) -> ".png"
                 else -> ".jpg"
             }
