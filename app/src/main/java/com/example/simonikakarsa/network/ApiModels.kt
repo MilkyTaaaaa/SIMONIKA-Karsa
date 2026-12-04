@@ -8,6 +8,12 @@ data class LoginRequest(
     val password: String
 )
 
+data class ForgotPasswordRequest(
+    val username: String,
+    val nip: String,
+    @SerializedName("new_password") val newPassword: String
+)
+
 data class LoginResponse(
     val message: String,
     val token: String,
@@ -43,6 +49,20 @@ data class UserProfileResponse(
 
 data class MessageResponse(
     val message: String
+)
+
+// --- KONFIGURASI GEOFENCE & JAM KERJA ---
+data class PengaturanSistemResponse(
+    @SerializedName("jam_masuk_senin_kamis") val jamMasukSeninKamis: String? = "07:30:00",
+    @SerializedName("jam_pulang_senin_kamis") val jamPulangSeninKamis: String? = "15:45:00",
+    @SerializedName("jam_masuk_jumat") val jamMasukJumat: String? = "07:30:00",
+    @SerializedName("jam_pulang_jumat") val jamPulangJumat: String? = "15:30:00",
+    @SerializedName("toleransi_terlambat_menit") val toleransiTerlambatMenit: Int = 15,
+    @SerializedName("radius_meter") val radiusMeter: Int = 100,
+    @SerializedName("latitude_kantor") val latitudeKantor: String? = null,
+    @SerializedName("longitude_kantor") val longitudeKantor: String? = null,
+    @SerializedName("batas_izin_sakit_per_bulan") val batasIzinSakitPerBulan: Int = 5,
+    @SerializedName("max_ukuran_file_mb") val maxUkuranFileMb: Int = 5
 )
 
 // --- 2. PRESENSI ---
@@ -143,7 +163,7 @@ data class LaporanHarianItem(
 
 data class LaporanHarianUpdateRequest(
     @SerializedName("realisasi_kegiatan") val realisasiKegiatan: String,
-    @SerializedName("is_luar_jam_kerja") val isLuarJamKerja: Boolean
+    @SerializedName("is_luar_jam_kerja") val isLuarJamKerja: Int
 )
 
 // --- 7. KINERJA / TUKIN 3 BULAN & FEEDBACK LURAH ---

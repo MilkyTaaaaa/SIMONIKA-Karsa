@@ -33,6 +33,7 @@ data class MainUiState(
     val userName: String = "",
     val userRole: String = "",
     val profile: UserProfileResponse? = null,
+    val pengaturanSistem: PengaturanSistemResponse? = null,
     val isLoading: Boolean = false,
     val feedbackMessage: String? = null,
     val isError: Boolean = false,
@@ -41,21 +42,26 @@ data class MainUiState(
     val draftAgenda: String = "",
     val lastGeoCheck: GeoValidationResult? = null,
 
-    // Tab Rekan Hari Ini
+    // Status presensi hari ini (untuk Dashboard & tombol Datang/Pulang)
+    val presensiDatangHariIni: PresensiItem? = null,
+    val presensiPulangHariIni: PresensiItem? = null,
+    val presensiIzinHariIni: PresensiItem? = null,
+
+    // Rekan Hari Ini
     val tanggalHariIni: String = "",
     val rekanList: List<RekanStatusItem> = emptyList(),
 
-    // Tab Riwayat & Rekap Presensi (+ Cache Offline SQLite)
+    // Riwayat & Rekap Presensi (+ Cache Offline SQLite)
     val selectedBulan: String = SimpleDateFormat("yyyy-MM", Locale.US).format(Date()),
     val riwayatList: List<PresensiItem> = emptyList(),
     val rekapItem: RekapItem? = null,
     val isOfflineCache: Boolean = false,
 
-    // Modul Agenda & Kegiatan (PPT)
+    // Modul Kegiatan & Agenda
     val rencanaBulanan: String? = null,
     val laporanList: List<LaporanHarianItem> = emptyList(),
 
-    // Modul Kinerja 3 Bulan & Feedback Lurah (PPT)
+    // Modul Kinerja (3 Bulan) & Feedback Lurah
     val tukinBulanIni: TukinItem? = null,
     val statusTukin: String = "",
     val riwayatKinerja3Bulan: List<KinerjaBulananSummary> = emptyList(),
@@ -99,7 +105,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cekRadiusKantor(lat: Double, lng: Double): GeoValidationResult {
-        val hasil = GeoUtils.validasiRadiusKantor(lat, lng)
+        val cfg = uiState.pengaturanSistem
+        val officeLat = cfg?.latitudeKantor?.toDoubleOrNull() ?: GeoUtils.OFFICE_LAT
+        val officeLng = cfg?.longitudeKantor?.toDoubleOrNull() ?: GeoUtils.OFFICE_LNG
+        val radius = cfg?.radiusMeter ?: GeoUtils.MAX_RADIUS_METER
+        val hasil = GeoUtils.validasiRadiusKantor(lat, lng, officeLat, officeLng, radius)
         uiState = uiState.copy(lastGeoCheck = hasil)
         return hasil
     }
@@ -141,7 +151,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return "$msg (Jarak: $jarak m, Maks: $radius m)"
                 }
 
-                // Ambil pesan validasi pertama dari Laravel (errors.{field}[0])
                 val errorsObj = json.optJSONObject("errors")
                 if (errorsObj != null) {
                     val keys = errorsObj.keys()
@@ -177,7 +186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== 1. AUTH & PROFIL ====================
+    // ==================== 1. AUTH, PROFIL & KONFIGURASI ====================
 
     fun login(username: String, password: String) {
         if (username.isBlank() || password.isBlank()) {
@@ -215,6 +224,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun forgotPassword(
+        username: String,
+        nip: String,
+        newPassword: String,
+        onSuccess: () -> Unit = {}
+    ) {
+        if (username.isBlank() || nip.isBlank() || newPassword.isBlank()) {
+            setStatus("Username, NIP, dan password baru wajib diisi.", isError = true)
+            return
+        }
+        if (newPassword.length < 6) {
+            setStatus("Password baru minimal 6 karakter.", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            try {
+                val response = api.forgotPassword(
+                    ForgotPasswordRequest(username.trim(), nip.trim(), newPassword)
+                )
+                if (response.isSuccessful) {
+                    setStatus(
+                        response.body()?.message ?: "Password berhasil direset. Silakan login kembali.",
+                        isError = false
+                    )
+                    onSuccess()
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal mereset password", e), isError = true)
+            }
+        }
+    }
+
     fun logout() {
         viewModelScope.launch {
             uiState = uiState.copy(isLoading = true)
@@ -245,6 +289,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 } else if (res.code() == 401) {
                     handleErrorResponse(res)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun loadPengaturanSistem() {
+        viewModelScope.launch {
+            try {
+                val res = api.getPengaturanSistem()
+                if (res.isSuccessful && res.body() != null) {
+                    uiState = uiState.copy(pengaturanSistem = res.body())
                 }
             } catch (_: Exception) {
             }
@@ -314,6 +370,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun submitPresensiPulang(
+        latitude: Double?,
+        longitude: Double?,
+        keterangan: String = "",
+        buktiUri: Uri?
+    ) {
+        if (latitude == null || longitude == null) {
+            setStatus("Koordinat GPS belum didapatkan. Tekan 'Ambil Lokasi GPS' dulu.", isError = true)
+            return
+        }
+        if (uiState.presensiDatangHariIni?.type != "tugas_luar") {
+            val geo = cekRadiusKantor(latitude, longitude)
+            if (!geo.isInRadius) {
+                setStatus(
+                    "Posisi presensi pulang di luar radius kantor (Jarak: ${geo.jarakMeter} m, Maks: ${geo.radiusMeter} m).",
+                    isError = true
+                )
+                return
+            }
+        }
+        if (buktiUri == null) {
+            setStatus("Foto selfie pulang wajib dilampirkan.", isError = true)
+            return
+        }
+
+        viewModelScope.launch {
+            uiState = uiState.copy(isLoading = true, feedbackMessage = null)
+            val partResult = withContext(Dispatchers.IO) {
+                FileUtils.uriToMultipartPart(appContext, buktiUri, "bukti")
+            }
+            val buktiPart = partResult.getOrElse { err ->
+                setStatus(err.message ?: "Gagal memproses foto selfie pulang.", isError = true)
+                return@launch
+            }
+
+            try {
+                val response = api.presensiPulang(
+                    latitude = latitude.toString().toTextBody(),
+                    longitude = longitude.toString().toTextBody(),
+                    keterangan = keterangan.trim().takeIf { it.isNotEmpty() }?.toTextBody(),
+                    bukti = buktiPart
+                )
+
+                if (response.isSuccessful) {
+                    setStatus(response.body()?.message ?: "Presensi pulang berhasil disimpan", isError = false)
+                    refreshAllData()
+                } else {
+                    setStatus(handleErrorResponse(response), isError = true)
+                }
+            } catch (e: Exception) {
+                setStatus(handleException("Gagal mengirim presensi pulang", e), isError = true)
+            }
+        }
+    }
+
     fun submitIzin(date: String, keterangan: String) {
         if (date.isBlank() || keterangan.isBlank()) {
             setStatus("Tanggal (YYYY-MM-DD) dan alasan izin wajib diisi.", isError = true)
@@ -361,6 +472,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAllData() {
         val bulan = uiState.selectedBulan
         loadProfile()
+        loadPengaturanSistem()
         loadRekanHariIni()
         loadRiwayatDanRekap(bulan)
         loadRencanaBulanan(bulan)
@@ -386,9 +498,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun extractTodayStatus(items: List<PresensiItem>): Triple<PresensiItem?, PresensiItem?, PresensiItem?> {
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val todayItems = items.filter { it.date == todayStr }
+        val datang = todayItems.firstOrNull { it.type == "datang" || it.type == "tugas_luar" }
+        val pulang = todayItems.firstOrNull { it.type == "pulang" }
+        val izin = todayItems.firstOrNull { it.type == "izin" }
+        return Triple(datang, pulang, izin)
+    }
+
     fun loadRiwayatDanRekap(bulan: String = uiState.selectedBulan) {
         viewModelScope.launch {
             uiState = uiState.copy(isLoading = true, selectedBulan = bulan)
+            val currentMonth = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
+            val isCurrentMonth = bulan == currentMonth
+
             try {
                 val riwayatRes = api.getRiwayatPresensi(bulan)
                 val rekapRes = api.getRekapPresensi(bulan)
@@ -404,9 +528,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         list.firstOrNull { it.userId == myId } ?: list.firstOrNull()
                     } else null
 
+                    val (datangToday, pulangToday, izinToday) = if (isCurrentMonth) {
+                        extractTodayStatus(items)
+                    } else {
+                        Triple(
+                            uiState.presensiDatangHariIni,
+                            uiState.presensiPulangHariIni,
+                            uiState.presensiIzinHariIni
+                        )
+                    }
+
                     uiState = uiState.copy(
                         riwayatList = items,
                         rekapItem = rekapData,
+                        presensiDatangHariIni = datangToday,
+                        presensiPulangHariIni = pulangToday,
+                        presensiIzinHariIni = izinToday,
                         isOfflineCache = false,
                         isLoading = false
                     )
@@ -417,8 +554,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val cached = withContext(Dispatchers.IO) {
                     localDb.getCachePresensi()
                 }
+                val (datangToday, pulangToday, izinToday) = extractTodayStatus(cached)
                 uiState = uiState.copy(
                     riwayatList = cached,
+                    presensiDatangHariIni = datangToday,
+                    presensiPulangHariIni = pulangToday,
+                    presensiIzinHariIni = izinToday,
                     isOfflineCache = true,
                     isLoading = false,
                     feedbackMessage = "Mode offline: menampilkan ${cached.size} data cache SQLite.",
@@ -428,7 +569,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ==================== 4. AGENDA / RENCANA BULANAN & KEGIATAN ====================
+    // ==================== 4. KEGIATAN & AGENDA ====================
 
     fun loadRencanaBulanan(bulan: String = uiState.selectedBulan) {
         viewModelScope.launch {
@@ -545,7 +686,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val response = api.updateLaporanHarian(
                     laporanId,
-                    LaporanHarianUpdateRequest(realisasiKegiatan.trim(), isLuarJamKerja)
+                    LaporanHarianUpdateRequest(realisasiKegiatan.trim(), if (isLuarJamKerja) 1 else 0)
                 )
                 if (response.isSuccessful) {
                     setStatus(response.body()?.message ?: "Laporan berhasil diperbarui", isError = false)
@@ -634,7 +775,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     uiState = uiState.copy(feedbackList = fbRes.body()!!.data)
                 }
 
-                // Ambil riwayat kinerja 3 bulan terakhir (tanpa request ganda jika bulan sama)
                 val fmt = SimpleDateFormat("yyyy-MM", Locale.US)
                 val cal = Calendar.getInstance()
                 val summaries = mutableListOf<KinerjaBulananSummary>()

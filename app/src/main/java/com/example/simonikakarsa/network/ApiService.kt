@@ -6,9 +6,12 @@ import retrofit2.Response
 import retrofit2.http.*
 
 interface ApiService {
-    // 1. Auth & Profil
+    // 1. Auth, Profil & Konfigurasi
     @POST("auth/login")
     suspend fun login(@Body body: LoginRequest): Response<LoginResponse>
+
+    @POST("auth/forgot-password")
+    suspend fun forgotPassword(@Body body: ForgotPasswordRequest): Response<MessageResponse>
 
     @POST("auth/logout")
     suspend fun logout(): Response<MessageResponse>
@@ -16,7 +19,10 @@ interface ApiService {
     @GET("me")
     suspend fun getProfile(): Response<UserProfileResponse>
 
-    // 2. Presensi & Monitoring Rekan
+    @GET("pengaturan-sistem")
+    suspend fun getPengaturanSistem(): Response<PengaturanSistemResponse>
+
+    // 2. Presensi (Datang, Tugas Luar, Pulang Manual, Izin, Pulang Awal, Rekan, Riwayat, Rekap)
     @Multipart
     @POST("presensi/datang")
     suspend fun presensiDatang(
@@ -24,6 +30,15 @@ interface ApiService {
         @Part("latitude") latitude: RequestBody,
         @Part("longitude") longitude: RequestBody,
         @Part("bukti_type") buktiType: RequestBody?,
+        @Part("keterangan") keterangan: RequestBody?,
+        @Part bukti: MultipartBody.Part
+    ): Response<MessageResponse>
+
+    @Multipart
+    @POST("presensi/pulang")
+    suspend fun presensiPulang(
+        @Part("latitude") latitude: RequestBody,
+        @Part("longitude") longitude: RequestBody,
         @Part("keterangan") keterangan: RequestBody?,
         @Part bukti: MultipartBody.Part
     ): Response<MessageResponse>
@@ -43,7 +58,7 @@ interface ApiService {
     @GET("presensi/rekap")
     suspend fun getRekapPresensi(@Query("bulan") bulan: String? = null): Response<RekapResponse>
 
-    // 3. Agenda / Rencana Bulanan
+    // 3. Kegiatan & Agenda (Rencana Bulanan + Laporan Harian)
     @GET("rencana-bulanan")
     suspend fun getRencanaBulanan(@Query("bulan") bulan: String? = null): Response<RencanaBulananResponse>
 
@@ -53,7 +68,6 @@ interface ApiService {
     @PUT("rencana-bulanan")
     suspend fun updateRencanaBulanan(@Body body: RencanaBulananRequest): Response<MessageResponse>
 
-    // 4. Kegiatan / Laporan Harian
     @GET("laporan-harian")
     suspend fun getLaporanHarian(@Query("bulan") bulan: String? = null): Response<LaporanHarianListResponse>
 
@@ -86,7 +100,7 @@ interface ApiService {
     @DELETE("laporan-harian/{id}")
     suspend fun hapusLaporanHarian(@Path("id") id: Int): Response<MessageResponse>
 
-    // 5. Kinerja / TUKIN & Feedback Lurah
+    // 4. Kinerja / TUKIN & Feedback Lurah
     @GET("tukin")
     suspend fun getTukin(@Query("bulan") bulan: String? = null): Response<TukinResponse>
 
